@@ -1,0 +1,327 @@
+import React, { useState, useEffect, useRef } from 'react';
+import { initializeApp } from "firebase/app";
+import { getAuth, signInAnonymously } from "firebase/auth";
+import { getFirestore } from "firebase/firestore";
+
+// Global environment variables
+const firebaseConfig = JSON.parse(__firebase_config);
+const app = initializeApp(firebaseConfig);
+const auth = getAuth(app);
+const db = getFirestore(app);
+
+const Icon = ({ name, size = 24, className = "" }) => {
+    const icons = {
+        Bot: <><rect x="3" y="11" width="18" height="10" rx="2"/><circle cx="12" cy="5" r="2"/><path d="M12 7v4"/></>,
+        Send: <><path d="m22 2-7 20-4-9-9-4Z"/><path d="M22 2 11 13"/></>,
+        Paperclip: <path d="m21.44 11.05-9.19 9.19a6 6 0 0 1-8.49-8.49l8.57-8.57A4 4 0 1 1 18 8.84l-8.59 8.51a2 2 0 0 1-2.83-2.83l8.49-8.48"/>,
+        Play: <polygon points="5 3 19 12 5 21 5 3"/>,
+        Pause: <><rect x="6" y="4" width="4" height="16"/><rect x="14" y="4" width="4" height="16"/></>,
+        Volume2: <><path d="M11 5L6 9H2v6h4l5 4V5z"/><path d="M15.54 8.46a5 5 0 0 1 0 7.07"/><path d="M19.07 4.93a10 10 0 0 1 0 14.14"/></>,
+        Loader: <><path d="M12 2v4"/><path d="M12 18v4"/><path d="M4.93 4.93l2.83 2.83"/><path d="M16.24 16.24l2.83 2.83"/><path d="M2 12h4"/><path d="M18 12h4"/><path d="M4.93 19.07l2.83-2.83"/><path d="M16.24 7.76l2.83-2.83"/></>,
+        X: <><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></>
+    };
+    return (
+        <svg xmlns="http://www.w3.org/2000/svg" width={size} height={size} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" className={className}>
+            {icons[name] || <circle cx="12" cy="12" r="10" />}
+        </svg>
+    );
+};
+
+const API_KEY = ""; 
+
+export default function App() {
+    const [messages, setMessages] = useState([]);
+    const [input, setInput] = useState('');
+    const [isLoading, setIsLoading] = useState(false);
+    const [attachment, setAttachment] = useState(null);
+    const [audioState, setAudioState] = useState({ playing: false, paused: false, currentId: null });
+    const audioRef = useRef(null);
+    const fileInputRef = useRef(null);
+    const chatEndRef = useRef(null);
+
+    useEffect(() => {
+        signInAnonymously(auth);
+        setMessages([{ id: 'welcome', role: 'ai', content: "Hello! I am Learnit. Your personal academic assistant for Zambian Law and more. How can I help you today?" }]);
+    }, []);
+
+    useEffect(() => {
+        chatEndRef.current?.scrollIntoView({ behavior: "smooth" });
+    }, [messages]);
+
+    const handleFileUpload = (e) => {
+        const file = e.target.files[0];
+        if (!file) return;
+
+        // Strict limit to prevent payload issues
+        if (file.size > 4 * 1024 * 1024) {
+            setMessages(prev => [...prev, { id: Date.now(), role: 'ai', content: "⚠️ File is too large. Please upload files smaller than 4MB to ensure a stable connection." }]);
+            return;
+        }
+        
+        const reader = new FileReader();
+        reader.onload = (evt) => {
+            const base64Data = evt.target.result.split(',')[1];
+            setAttachment({
+                name: file.name,
+                type: file.type || "application/pdf",
+                data: base64Data
+            });
+        };
+        reader.onerror = () => {
+            setMessages(prev => [...prev, { id: Date.now(), role: 'ai', content: "❌ Error reading file. Please try again." }]);
+        };
+        reader.readAsDataURL(file);
+    };
+
+    const fetchWithRetry = async (url, options, retries = 5) => {
+        for (let i = 0; i < retries; i++) {
+            try {
+                const response = await fetch(url, options);
+                if (response.status === 429 || response.status >= 500) {
+                    const delay = Math.pow(2, i) * 1000;
+                    await new Promise(res => setTimeout(res, delay));
+                    continue;
+                }
+                return response;
+            } catch (err) {
+                if (i === retries - 1) throw err;
+                const delay = Math.pow(2, i) * 1000;
+                await new Promise(res => setTimeout(res, delay));
+            }
+        }
+        throw new Error("Maximum retries reached");
+    };
+
+    const onSendMessage = async () => {
+        if (!input.trim() && !attachment) return;
+        
+        const userMsg = { 
+            id: Date.now(), 
+            role: 'user', 
+            content: input || `Uploaded file: ${attachment?.name}`, 
+            attachmentName: attachment?.name 
+        };
+        
+        setMessages(prev => [...prev, userMsg]);
+        
+        const bodyInput = input;
+        const bodyAttachment = attachment;
+        
+        setInput('');
+        setAttachment(null);
+        setIsLoading(true);
+
+        try {
+            const parts = [];
+            if (bodyInput.trim()) parts.push({ text: bodyInput });
+            if (bodyAttachment) {
+                parts.push({ 
+                    inlineData: { 
+                        mimeType: bodyAttachment.type, 
+                        data: bodyAttachment.data 
+                    } 
+                });
+            }
+
+            const response = await fetchWithRetry(`https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash-preview-09-2025:generateContent?key=${API_KEY}`, {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({
+                    contents: [{ parts }],
+                    systemInstruction: { 
+                        parts: [{ text: "You are Learnit, an expert academic assistant. Analyze the uploaded file in detail. If it is a Zambian Law document, provide legal context. Maintain a professional yet helpful educational tone." }] 
+                    }
+                })
+            });
+
+            // Safer JSON parsing
+            const responseText = await response.text();
+            if (!response.ok) {
+                let errMessage = `Error ${response.status}`;
+                try {
+                    const errJson = JSON.parse(responseText);
+                    errMessage = errJson?.error?.message || errMessage;
+                } catch(e) {}
+                throw new Error(errMessage);
+            }
+            
+            const data = JSON.parse(responseText);
+            const text = data.candidates?.[0]?.content?.parts?.[0]?.text || "I processed the file but couldn't generate a text summary.";
+            setMessages(prev => [...prev, { id: Date.now() + 1, role: 'ai', content: text }]);
+        } catch (e) {
+            console.error("Upload Error:", e);
+            setMessages(prev => [...prev, { id: Date.now() + 1, role: 'ai', content: "❌ Connection Error: " + e.message + ". This often happens with larger files or unstable connections. Please try again with a smaller file." }]);
+        } finally {
+            setIsLoading(false);
+        }
+    };
+
+    const handleTTS = async (text, msgId) => {
+        if (audioState.currentId === msgId && audioRef.current) {
+            if (audioState.playing) {
+                audioRef.current.pause();
+                setAudioState(prev => ({ ...prev, playing: false, paused: true }));
+            } else {
+                audioRef.current.play();
+                setAudioState(prev => ({ ...prev, playing: true, paused: false }));
+            }
+            return;
+        }
+
+        if (audioRef.current) {
+            audioRef.current.pause();
+            audioRef.current = null;
+        }
+        
+        setIsLoading(true);
+
+        try {
+            // Clean text to avoid speech synthesis artifacts from Markdown
+            const cleanText = text
+                .replace(/[*#_~`>]/g, '') // Remove basic markdown symbols
+                .replace(/\[.*?\]\(.*?\)/g, '') // Remove links
+                .substring(0, 3000); // Increased limit for longer reading sessions
+
+            const response = await fetchWithRetry(`https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash-preview-tts:generateContent?key=${API_KEY}`, {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({
+                    contents: [{ parts: [{ text: `Say clearly: ${cleanText}` }] }],
+                    generationConfig: {
+                        responseModalities: ["AUDIO"],
+                        speechConfig: { voiceConfig: { prebuiltVoiceConfig: { voiceName: "Kore" } } }
+                    },
+                    model: "gemini-2.5-flash-preview-tts"
+                })
+            });
+            
+            const result = await response.json();
+            const pcmBase64 = result.candidates?.[0]?.content?.parts?.find(p => p.inlineData)?.inlineData?.data;
+            if (!pcmBase64) throw new Error("No audio data returned");
+
+            const audioBlob = pcmToWav(pcmBase64, 24000);
+            const url = URL.createObjectURL(audioBlob);
+            const audio = new Audio(url);
+            audioRef.current = audio;
+            
+            audio.onended = () => {
+                setAudioState({ playing: false, paused: false, currentId: null });
+                URL.revokeObjectURL(url);
+            };
+            
+            audio.onerror = () => {
+                console.error("Audio playback error");
+                setAudioState({ playing: false, paused: false, currentId: null });
+            };
+
+            await audio.play();
+            setAudioState({ playing: true, paused: false, currentId: msgId });
+        } catch (e) {
+            console.error("TTS Error:", e);
+        } finally {
+            setIsLoading(false);
+        }
+    };
+
+    const pcmToWav = (base64, sampleRate) => {
+        const binaryString = atob(base64);
+        const buffer = new ArrayBuffer(binaryString.length);
+        const bytes = new Uint8Array(buffer);
+        for (let i = 0; i < binaryString.length; i++) bytes[i] = binaryString.charCodeAt(i);
+        const wavHeader = new ArrayBuffer(44);
+        const view = new DataView(wavHeader);
+        const writeString = (o, s) => { for (let i = 0; i < s.length; i++) view.setUint8(o + i, s.charCodeAt(i)); };
+        writeString(0, 'RIFF');
+        view.setUint32(4, 32 + buffer.byteLength, true);
+        writeString(8, 'WAVE');
+        writeString(12, 'fmt ');
+        view.setUint32(16, 16, true);
+        view.setUint16(20, 1, true);
+        view.setUint16(22, 1, true);
+        view.setUint32(24, sampleRate, true);
+        view.setUint32(28, sampleRate * 2, true);
+        view.setUint16(32, 2, true);
+        view.setUint16(34, 16, true);
+        writeString(36, 'data');
+        view.setUint32(40, buffer.byteLength, true);
+        return new Blob([wavHeader, buffer], { type: 'audio/wav' });
+    };
+
+    return (
+        <div className="flex h-screen bg-slate-950 text-slate-200 font-sans">
+            <aside className="w-64 bg-slate-900 border-r border-white/5 flex flex-col p-6 hidden md:flex">
+                <div className="flex items-center gap-3 mb-10">
+                    <div className="bg-indigo-600 p-2 rounded-xl shadow-lg shadow-indigo-600/20"><Icon name="Bot" size={20} className="text-white" /></div>
+                    <h1 className="text-xl font-bold tracking-tighter">Learnit</h1>
+                </div>
+                <div className="flex-1 space-y-2">
+                    <div className="p-3 bg-emerald-500/10 rounded-xl text-[10px] text-emerald-400 border border-emerald-500/20 font-bold uppercase tracking-widest">
+                        System Online
+                    </div>
+                </div>
+                <div className="mt-auto pt-6 border-t border-white/5 text-[10px] text-slate-500 font-medium">
+                    &copy; 2024 Learnit AI
+                </div>
+            </aside>
+
+            <main className="flex-1 flex flex-col relative overflow-hidden">
+                <header className="h-16 border-b border-white/5 flex items-center justify-between px-8 bg-slate-950/50 backdrop-blur-md">
+                    <span className="text-[10px] font-bold text-slate-500 uppercase tracking-widest">Academic Intelligence Core</span>
+                </header>
+
+                <div className="flex-1 overflow-y-auto p-4 md:p-8 space-y-6">
+                    {messages.map((m) => (
+                        <div key={m.id} className={`flex ${m.role === 'user' ? 'justify-end' : 'justify-start'}`}>
+                            <div className={`max-w-[90%] md:max-w-[80%] rounded-2xl md:rounded-[2rem] p-4 md:p-6 ${m.role === 'user' ? 'bg-indigo-600 shadow-lg' : 'bg-slate-900 border border-white/10 shadow-lg'}`}>
+                                <div className="flex justify-between items-start mb-2 opacity-50 text-[10px] font-bold uppercase tracking-widest">
+                                    <span>{m.role === 'user' ? 'Scholar' : 'Learnit'}</span>
+                                    {m.role === 'ai' && (
+                                        <button onClick={() => handleTTS(m.content, m.id)} className="hover:text-white transition-colors">
+                                            {audioState.currentId === m.id && audioState.playing ? <Icon name="Pause" size={14} /> : <Icon name="Volume2" size={14} />}
+                                        </button>
+                                    )}
+                                </div>
+                                <div className="text-sm leading-relaxed whitespace-pre-wrap">{m.content}</div>
+                                {m.attachmentName && (
+                                    <div className="mt-2 text-[10px] bg-black/20 p-2 rounded-lg flex items-center gap-2 border border-white/5">
+                                        <Icon name="Paperclip" size={12}/> {m.attachmentName}
+                                    </div>
+                                )}
+                            </div>
+                        </div>
+                    ))}
+                    {isLoading && <div className="text-[10px] font-bold text-slate-500 animate-pulse uppercase tracking-widest ml-2 flex items-center gap-2"><Icon name="Loader" size={12} className="animate-spin" /> Learnit is working...</div>}
+                    <div ref={chatEndRef} />
+                </div>
+
+                <div className="p-4 md:p-8">
+                    <div className="max-w-4xl mx-auto relative bg-slate-900 border border-white/10 rounded-3xl md:rounded-[2.5rem] shadow-2xl p-2 transition-all focus-within:ring-2 focus-within:ring-indigo-500/20">
+                        {attachment && (
+                            <div className="px-4 py-2 bg-indigo-500/20 border-b border-white/5 flex justify-between items-center text-[10px] font-bold text-indigo-400">
+                                <span className="flex items-center gap-2"><Icon name="Paperclip" size={12}/> {attachment.name}</span>
+                                <button onClick={() => setAttachment(null)} className="hover:text-white"><Icon name="X" size={14}/></button>
+                            </div>
+                        )}
+                        <div className="flex items-center gap-2 px-2">
+                            <button onClick={() => fileInputRef.current.click()} className="p-3 text-slate-400 hover:text-white transition-colors" title="Upload File">
+                                <Icon name="Paperclip" size={20} />
+                            </button>
+                            <input type="file" ref={fileInputRef} className="hidden" onChange={handleFileUpload} accept="application/pdf,image/*" />
+                            <textarea 
+                                value={input}
+                                onChange={e => setInput(e.target.value)}
+                                onKeyDown={e => { if(e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); onSendMessage(); } }}
+                                className="flex-1 bg-transparent border-none outline-none py-4 text-sm resize-none"
+                                placeholder="Consult Learnit..."
+                                rows={1}
+                            />
+                            <button onClick={onSendMessage} disabled={isLoading} className="p-3 bg-indigo-600 text-white rounded-full hover:bg-indigo-500 disabled:opacity-50 shadow-lg transition-all active:scale-95">
+                                <Icon name="Send" size={20} />
+                            </button>
+                        </div>
+                    </div>
+                </div>
+            </main>
+        </div>
+    );
+}
